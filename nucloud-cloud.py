@@ -166,8 +166,15 @@ def read_fact(cloud, name, secret):
         return path.read_text().rstrip('\n')
 
 
+def source(cloud, field):
+    name = fact_name(field)
+    if field == 'API_URL' and os.environ.get('ACCOUNT') and name not in facts(cloud):
+        return 'cloud.api_url'
+    return name
+
+
 def value(cloud, field):
-    return read_fact(cloud, fact_name(field), secret=field not in PUBLIC)
+    return read_fact(cloud, source(cloud, field), secret=field not in PUBLIC)
 
 
 def api(cloud, root='.'):
@@ -236,7 +243,7 @@ def line(ok, name, text):
 def declared_check(cloud, declared, wanted, account, root):
     sets = os.environ.get('NUCLOUD_FACT_SETS', '').split()
     for field in wanted:
-        name = 'kubeconfig' if field == 'KUBECONFIG' else fact_name(field)
+        name = 'kubeconfig' if field == 'KUBECONFIG' else source(cloud, field)
         group = ('account-' if name.startswith('cloud.accounts.') else '') + name.split('.')[-1]
         if group in declared and group not in sets:
             sets.append(group)
@@ -280,7 +287,7 @@ def check(names, root='.'):
             rows = facts(cloud) if wanted else {}
             missing, plain = [], []
             for field in wanted:
-                name = 'kubeconfig' if field == 'KUBECONFIG' else fact_name(field)
+                name = 'kubeconfig' if field == 'KUBECONFIG' else source(cloud, field)
                 row = rows.get(name)
                 if not row:
                     missing.append(name)
