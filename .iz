@@ -1,14 +1,10 @@
 [extends.clouds]
-location = { git = "https://github.com/IzumaNetworks/nucloud.git", rev = "0602b64a0fc69603b258b82e972937a2d404b810", path = "templates/iz" }
+location = { git = "https://github.com/IzumaNetworks/nucloud.git", rev = "9fab509f6ce4edcb0992c3926cc705535ceb4abe", path = "templates/iz" }
 
 [machine.k3s-ed.facts]
-kubeconfig_path = { required_for = "all, deploy" }
 
 [machine.k3s-trav-c.facts]
-kubeconfig_path = { required_for = "all, deploy" }
 
 [machine.k3s-golden.facts]
-kubeconfig_path = { required_for = "all, deploy" }
 
 [machine.staging.facts]
-kubeconfig_path = { required_for = "all, deploy" }

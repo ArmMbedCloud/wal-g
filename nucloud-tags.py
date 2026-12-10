@@ -19,6 +19,8 @@ test-tags.lock records each case's tags; a tag a case loses needs a line
 `# removed <case> <tag>: <why>` in the lock, or check fails.
 """
 import ast
+import fnmatch
+import hashlib
 import json
 import os
 import re
@@ -34,7 +36,7 @@ ROOT = Path(os.environ.get('NUCLOUD_TAGS_ROOT') or Path(__file__).resolve().pare
 SKIP_DIRS = {'.git', 'node_modules', '.venv', 'venv', '.claude', '__pycache__', 'target', 'build', 'dist'}
 PYTEST_BUILTIN = {'parametrize', 'skipif', 'usefixtures', 'xfail', 'filterwarnings', 'timeout', 'flaky', 'asyncio', 'order', 'dependency', 'run',
                   'trylast', 'tryfirst', 'hookwrapper', 'optionalhook'}
-TAG = re.compile(r'^[a-z0-9]+(-[a-z0-9]+)*:[a-z0-9]+(-[a-z0-9]+)*$')
+TAG = re.compile(r'^[a-z0-9]+(-[a-z0-9]+)*(:[a-z0-9]+(-[a-z0-9]+)*)+$')  # group:name, or group:name:part
 
 
 class Problem(Exception):
@@ -61,17 +63,20 @@ def vocabulary():
             tags[name] = row
     alias = {}
     for name, row in tags.items():
-        alias[name.replace(':', '.', 1)] = name  # the Gherkin spelling, @cloud.read-only (behave reads ':' as a limit)
+        alias[name.replace(':', '.')] = name  # the Gherkin spelling, @cloud.read-only (behave reads ':' as a limit)
         alias[re.sub(r'[^A-Za-z0-9_]', '_', name)] = name  # the pytest marker spelling, cloud_read_only
         for a in row.get('aliases', []):
             alias[a.removeprefix('pytest.mark.').lstrip('@')] = name
-    return {'tags': tags, 'groups': groups, 'prefix': prefix, 'alias': alias}
+    return {'tags': tags, 'groups': groups, 'prefix': prefix, 'alias': alias, 'retired': dict(v.get('retired', {})),
+            'open': set(v.get('open', {}).get('groups', []))}
 
 
 def canonical(native, voc):
     """A native spelling's canonical tag: itself when canonical, its alias target, else None."""
     t = native.lstrip('@').removeprefix('pytest.mark.')
     if t in voc['tags']:
+        return t
+    if t.split(':', 1)[0] in voc['open'] and TAG.match(t):  # open groups take any measured name (api:devices)
         return t
     return voc['alias'].get(t)
 
@@ -81,7 +86,7 @@ def native_spellings(tag, voc, framework):
     names = [tag] + [a.removeprefix('pytest.mark.').lstrip('@') for a in voc['tags'].get(tag, {}).get('aliases', [])]
     if framework == 'pytest':
         return sorted({re.sub(r'[^A-Za-z0-9_]', '_', n) for n in names})
-    return sorted({n.replace(':', '.', 1) for n in names})
+    return sorted({n.replace(':', '.') for n in names})
 
 
 def split(value):
@@ -90,12 +95,17 @@ def split(value):
 
 def selection(voc):
     """(include, exclude) canonical tag sets for this run."""
-    include, exclude = split(os.environ.get('TAGS')), split(os.environ.get('EXCLUDE_TAGS'))
+    include, exclude = [[voc['alias'].get(t, t) for t in split(os.environ.get(v))] for v in ('TAGS', 'EXCLUDE_TAGS')]
     for t in include + exclude:
         if t not in voc['tags']:
             raise Problem(f'unknown tag {t}; see test-tags.toml (or test-tags.local.toml)')
-    held = [t for t, row in voc['tags'].items() if row.get('default') == 'exclude' and t not in include]
+    stage = os.environ.get('NUCLOUD_STAGE') or os.environ.get('MACHINE') or ''
+    held = [t for t, row in voc['tags'].items()
+            if (row.get('default') == 'exclude' or stage in row.get('absent_on', [])) and t not in include]
     return include, sorted(set(exclude) | set(held))
+
+
+SAFE = ('cloud:read-only', 'needs:offline')  # what a read-only stage runs: reads only, or no cloud at all
 
 
 def args(framework, voc):
@@ -107,7 +117,7 @@ def args(framework, voc):
         if include:
             out.append('--tags=' + ','.join('@' + n for t in include for n in sp(t)))
         if read_only:
-            out.append('--tags=' + ','.join('@' + n for n in sp('cloud:read-only')))
+            out.append('--tags=' + ','.join('@' + n for t in SAFE for n in sp(t)))
         out += ['--tags=~@' + n for t in exclude for n in sp(t)]
         return out
     if framework in ('cucumber', 'pytest'):
@@ -116,7 +126,7 @@ def args(framework, voc):
         if include:
             terms.append('(' + ' or '.join(at + n for t in include for n in sp(t)) + ')')
         if read_only:
-            terms.append('(' + ' or '.join(at + n for n in sp('cloud:read-only')) + ')')
+            terms.append('(' + ' or '.join(at + n for t in SAFE for n in sp(t)) + ')')
         terms += ['not ' + at + n for t in exclude for n in sp(t)]
         expr = ' and '.join(terms)
         if framework == 'cucumber':  # Cucumber-JVM 2-6 read tag expressions from cucumber.options
@@ -180,9 +190,47 @@ def gherkin_cases():
     return cases
 
 
+def pytest_config():
+    """[(directory, python_files, python_classes, python_functions)] from every pytest.ini, tox.ini, setup.cfg and
+    pyproject.toml in the repo; pytest's defaults for the repo root when none sets python_files."""
+    import configparser
+    out = []
+    for name, section in (('pytest.ini', 'pytest'), ('tox.ini', 'pytest'), ('setup.cfg', 'tool:pytest'), ('pyproject.toml', None)):
+        for path in source_files(name):
+            opts = {}
+            try:
+                if section is None:
+                    opts = tomllib.loads(path.read_text()).get('tool', {}).get('pytest', {}).get('ini_options', {})
+                    opts = {k: ' '.join(v) if isinstance(v, list) else str(v) for k, v in opts.items()}
+                else:
+                    cp = configparser.ConfigParser(interpolation=None)
+                    cp.read_string(path.read_text(errors='replace'))
+                    opts = dict(cp[section]) if cp.has_section(section) else {}
+            except Exception:
+                continue
+            if 'python_files' in opts:
+                out.append((path.parent, opts['python_files'].split(), opts.get('python_classes', 'Test').split(),
+                            opts.get('python_functions', 'test').split()))
+    covered = {d for d, *_ in out}
+    if ROOT not in covered:
+        out.append((ROOT, ['test_*.py', '*_test.py'], ['Test'], ['test']))
+    return out
+
+
+def _named(name, patterns):  # pytest: a pattern without a glob character is a prefix
+    return any(fnmatch.fnmatch(name, p) if any(ch in p for ch in '*?[') else name.startswith(p) for p in patterns)
+
+
 def pytest_cases():
     cases = {}
-    for f in sorted(list(source_files('test_*.py')) + list(source_files('*_test.py'))):
+    files = {}
+    for base, file_globs, class_globs, func_globs in sorted(pytest_config(), key=lambda c: len(c[0].parts)):
+        for g in file_globs:
+            for f in base.rglob(g):
+                if f.is_file() and f.suffix == '.py' and f.name != 'conftest.py' and not SKIP_DIRS.intersection(f.relative_to(ROOT).parts):
+                    files[f] = (class_globs, func_globs)  # the deepest config wins
+    for f in sorted(files):
+        class_globs, func_globs = files[f]
         try:
             tree = ast.parse(f.read_text(errors='replace'))
         except SyntaxError:
@@ -222,13 +270,13 @@ def pytest_cases():
                 if isinstance(base, ast.Name) and base.id in classes and base.id not in seen:
                     out.update(methods(classes[base.id], seen + (cls.name,)))
             for item in cls.body:
-                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name.startswith('test') and not fixture(item):
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and _named(item.name, func_globs) and not fixture(item):
                     out[item.name] = item
             return out
         for node in tree.body:
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith('test') and not fixture(node):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and _named(node.name, func_globs) and not fixture(node):
                 cases[f'{rel}::{node.name}'] = module + marks(node.decorator_list)
-            elif isinstance(node, ast.ClassDef) and (node.name.startswith('Test') or any(
+            elif isinstance(node, ast.ClassDef) and (_named(node.name, class_globs) or any(
                     (isinstance(base, ast.Attribute) and base.attr.endswith('TestCase')) or (isinstance(base, ast.Name) and base.id.endswith('TestCase'))
                     for base in node.bases)):
                 cls = marks(node.decorator_list)
@@ -278,14 +326,59 @@ def framework():
     return os.environ.get('TEST_FRAMEWORK') or 'none'
 
 
+def case_instances(out, native):
+    """Expand source-bound pytest collection IDs without importing test code."""
+    path = ROOT / 'nucloud-cases.json'
+    if not path.exists():
+        return out
+    try:
+        catalog = json.loads(path.read_text())
+        if not isinstance(catalog, dict) or catalog.get('schema') != 'nucloud.case-instances/v1':
+            raise ValueError('unsupported schema')
+        sources, instances = catalog['sources'], catalog['instances']
+        if not isinstance(sources, dict) or not sources or not isinstance(instances, list) or not instances:
+            raise ValueError('nonempty sources and instances required')
+        for rel, expected in sources.items():
+            source = ROOT / rel
+            if not isinstance(rel, str) or Path(rel).is_absolute() or '..' in Path(rel).parts:
+                raise ValueError('source paths must stay inside the repository')
+            if not source.is_file() or not source.resolve().is_relative_to(ROOT.resolve()):
+                raise ValueError(f'source unavailable: {rel}')
+            if not isinstance(expected, str) or hashlib.sha256(source.read_bytes()).hexdigest() != expected:
+                raise ValueError(f'stale source: {rel}')
+        groups = {}
+        seen = set()
+        for node in instances:
+            if not isinstance(node, str) or '[' not in node or not node.endswith(']') or any(c in node for c in '\r\n\t'):
+                raise ValueError('instances must be complete parameterized pytest node IDs')
+            base = node.split('[', 1)[0]
+            if node in seen or base not in native or KIND.get(base) != 'pytest':
+                raise ValueError(f'duplicate or unknown pytest instance: {node}')
+            if base.split('::', 1)[0] not in sources:
+                raise ValueError(f'instance source hash missing: {base}')
+            seen.add(node)
+            groups.setdefault(base, []).append(node)
+        for base, nodes in groups.items():
+            inherited = out.pop(base)
+            for node in nodes:
+                if node in out:
+                    explicit = out.pop(node)
+                    out[node] = (sorted(set(inherited[0]) | set(explicit[0])), inherited[1] + explicit[1],
+                                 inherited[2] + explicit[2])
+                else:
+                    out[node] = inherited
+                KIND[node] = 'pytest'
+        return dict(sorted(out.items()))
+    except (ValueError, TypeError, KeyError, OSError) as exc:
+        raise Problem(f'nucloud-cases.json: {exc}') from exc
+
+
 def cases(voc):
     """{case: (canonical tags, unknown native tags)} from source plus the overlay."""
     found, kind = {}, {}
     for name, detect in DETECTORS.items():
         for case, tags in detect().items():
             found[case], kind[case] = tags, name
-    if not found:  # a suite with no case-level source is one case: the suite
-        found['suite'], kind['suite'] = [], 'suite'
     overlay = ROOT / 'test-tags.cases.tsv'
     extra = {}
     if overlay.exists() and not os.environ.get('NUCLOUD_TAGS_NO_OVERLAY'):  # the classifier reads source tags only
@@ -293,6 +386,8 @@ def cases(voc):
             if line.strip() and not line.startswith('#'):
                 case, _, tags = line.partition('\t')
                 extra[case] = tags.split()
+    if not found and not extra:  # a suite with no case-level source and no listed cases is one case: the suite
+        found['suite'], kind['suite'] = [], 'suite'
     out = {}
     for case in sorted(set(found) | set(extra)):
         tags, unknown = set(), []
@@ -304,7 +399,7 @@ def cases(voc):
                 unknown.append(n)
         out[case] = (sorted(tags), unknown, extra.get(case, []))
         KIND[case] = kind.get(case, 'overlay')
-    return out
+    return case_instances(out, found)
 
 
 KIND = {}
@@ -336,8 +431,9 @@ def check(voc, update):
             for n in natives[case]:
                 if ':' in n:
                     failures.append(f'{case}: tag {n} uses ":"; write it @{n.lstrip("@").replace(":", ".", 1)} (behave reads ":" as a run limit)')
+        measured = {canonical(n, voc) for n in overlay}  # the overlay carries tiers from measured runs
         for t in tags:
-            if t.startswith('tier:'):
+            if t.startswith('tier:') and t not in measured:
                 failures.append(f'{case}: {t} is hand-set; tiers come from measured runs (make test-timings)')
         for n in overlay:
             if not TAG.match(n.lstrip('@')) and canonical(n, voc) is None:
@@ -346,7 +442,7 @@ def check(voc, update):
     for case, before in lock.items():
         now = set(found.get(case, ([], [], []))[0])
         for t in sorted(before - now):
-            if (case, t) not in removed:
+            if (case, t) not in removed and t not in voc['retired']:
                 failures.append(f'{case}: lost {t}; record "# removed {case} {t}: <why>" in test-tags.lock')
     if update and not failures:
         notes = [l for l in (path.read_text().splitlines() if path.exists() else []) if l.startswith('#')]
@@ -356,7 +452,7 @@ def check(voc, update):
     bad, ok, off = ('\033[1;31m', '\033[32m', '\033[0m') if color else ('', '', '')
     for f in failures:
         print(f'  {bad}FAIL{off}  {f}')
-    untagged = sum(1 for t, _, _ in found.values() if not any(x.startswith('cloud:') for x in t))
+    untagged = sum(1 for t, _, _ in found.values() if not any(x.startswith('cloud:') for x in t) and 'needs:offline' not in t)
     if failures:
         print(f'{bad}==> {len(failures)} tag problem(s) in {len(found)} case(s){off}', file=sys.stderr)
         return 1
@@ -375,7 +471,7 @@ def main(argv):
         read_only = os.environ.get('NUCLOUD_READ_ONLY') == '1'
         for case, (tags, _, _) in cases(voc).items():
             t = set(tags)
-            if (not include or t & set(include)) and not t & set(exclude) and (not read_only or 'cloud:read-only' in t):
+            if (not include or t & set(include)) and not t & set(exclude) and (not read_only or t & set(SAFE)):
                 print(case)
     elif cmd == 'cases':
         for case, (tags, unknown, _) in cases(voc).items():
@@ -386,7 +482,7 @@ def main(argv):
     elif cmd == 'check':
         return check(voc, '--update' in argv)
     elif cmd == 'vocabulary':
-        print(json.dumps({k: v for k, v in voc.items() if k != 'groups'} | {'groups': sorted(voc['groups'])}, indent=1))
+        print(json.dumps({k: sorted(v) if isinstance(v, set) else v for k, v in voc.items()}, indent=1))
     else:
         raise Problem('usage: nucloud-tags.py args <framework>|cases [--json]|select|check [--update]|vocabulary')
     return 0

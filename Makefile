@@ -1,5 +1,10 @@
 # nucloud entrypoint: isolated Docker targets
-NUCLOUD_TARGETS := help prereqs images build image sbom test test-timings tags tags-check setup smoke image-load stage-check kubeconfig running deploy deploy-only push run clean
+NUCLOUD_TARGETS := help images prereqs install all build image sbom test report-send inventory-send report-check setup tags tags-check test-timings smoke image-load stage-check kubeconfig running deploy deploy-only push run clean
+# REPORT defaults to [nucloud] report in the untracked .izlocal, this system's trackHammer.
+# REPORT=<url or path> on the command line or in the environment wins; REPORT= turns reporting off.
+ifeq ($(origin REPORT),undefined)
+REPORT := $(shell python3 -c 'import pathlib,sys; toml=__import__("tomllib" if sys.version_info >= (3,11) else "tomli"); p=pathlib.Path(".izlocal"); print(toml.loads(p.read_text()).get("nucloud",{}).get("report","") if p.is_file() else "")' 2>/dev/null)
+endif
 ifeq ($(strip $(NATIVE)$(filter-out $(NUCLOUD_TARGETS),$(MAKECMDGOALS))),)
 include Makefile.nucloud
 else

@@ -4,3 +4,6 @@
 **/target
 **/.gradle
 **/build/tmp
+.nucloud-logs/
+
+.claude/
