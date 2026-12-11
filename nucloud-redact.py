@@ -1,8 +1,10 @@
 """The secret filter of the nucloud template, stdin to stdout: makehelp-nucloud.sh passes the suite's output and its
 copied service logs through it, and the runner (scripts/testing-full-run.py) the logs it keeps. It masks this run's
-secret values, Izuma API keys and private keys, including private keys a suite prints base64-encoded.
+secret values, Izuma API keys, API gateway reference tokens and private keys, including private keys a suite prints
+base64-encoded.
 
-  * a PEM private key, on one line or several, becomes <redacted ... private key>.
+  * a PEM private key, on one line or several, becomes <redacted ... private key>; a key printed without its
+    END line ends at the next line that is no key body, so the lines after it stay.
   * a base64 token of 100+ characters (standard or URL-safe alphabet) is masked when it decodes to text holding
     "PRIVATE KEY-----" (a PEM key, alone or beside a certificate, or inside JSON), or to DER that opens like a
     private key: SEQUENCE, then INTEGER version 0, 1 or 3 (PKCS#8, PKCS#1, SEC1, PKCS#12).
@@ -13,10 +15,12 @@ Certificates, public keys and ordinary payloads decode to neither, so they pass 
 import base64, binascii, os, re, sys
 
 key = re.compile(r"\bak_[0-9A-Za-z]{20,}")
+ref = re.compile(r"\brt_(?=[A-Za-z0-9+/=_-]*\d)[A-Za-z0-9+/=_-]{20,}")  # an API gateway reference token; a digit sets it apart from an identifier
 whole = re.compile(r"-----BEGIN ([A-Z ]*)PRIVATE KEY-----.*?-----END \1PRIVATE KEY-----")
 opened = re.compile(r"-----BEGIN ([A-Z ]*)PRIVATE KEY-----.*")
 token = re.compile(r"(?<![A-Za-z0-9+/_-])[A-Za-z0-9+/_-]{100,}={0,2}")
 b64line = re.compile(r"[A-Za-z0-9+/_-]{40,}={0,2}")
+body = re.compile(r"[A-Za-z0-9+/=]{0,76}|[A-Za-z-]+: \S.*")  # a PEM body line: base64, blank, or an RFC 1421 header
 MASK = "<redacted base64 private key>"
 HELD = 400  # wrapped-blob lines held back at most; a 4096-bit RSA key wraps to about 50
 
@@ -63,10 +67,14 @@ def run(lines, environ=os.environ):
         for v in vals:
             line = line.replace(v, "<redacted>")
         line = key.sub("ak_<redacted>", line)
-        if pem:  # inside a multi-line key: drop lines up to and including its END line
+        line = ref.sub("rt_<redacted>", line)
+        if pem:  # inside a multi-line key: drop its body lines up to and including its END line
             if re.search(r"-----END [A-Z ]*PRIVATE KEY-----", line):
                 pem = False
-            continue
+                continue
+            if body.fullmatch(line.strip()):
+                continue
+            pem = False  # a key printed without its END line: the next line that is no key body ends it
         line = whole.sub(r"<redacted \1private key>", line)  # a key on one line (JSON with escaped newlines)
         if opened.search(line):
             yield from flush()

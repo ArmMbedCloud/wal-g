@@ -231,6 +231,10 @@ def case_verdicts(text):
             continue
         if j.get('id'):
             out['bdd::' + j['id']] = {'passed': 'PASSED', 'failed': 'FAILED', 'error': 'ERROR', 'skipped': 'SKIPPED'}.get(j.get('result'), 'ERROR')
+    named = {k[len('bdd::'):].partition('::')[2] for k in out if k.startswith('bdd::')}
+    for k in [k for k in out if not k.startswith('bdd::') and '::' in k and k.split('::', 1)[1] in named
+              and (k.startswith('behave::') or k.split('::', 1)[0].endswith('.feature'))]:
+        del out[k]  # behave printed the scenario too; the BDD runner's line is its one verdict
     seen_ice = {}
     for table in ([] if out else re.split(r'^\| *Testcase +\| *Verdict +\|.*$', text, flags=re.M)[1:]):  # icetea results table, when no other line keyed the cases
         for name, v in re.findall(r'^\| (\S+) +\| +(pass|fail|inconclusive|skip) +\|', table.split('\n\n', 1)[0], re.M):
@@ -248,7 +252,7 @@ def case_verdicts(text):
 
 def case_ms(text):
     """{logged case id: ms} from the per-case timings a log prints: pytest --durations (setup+call+teardown),
-    Go `--- PASS: name (0.12s)`, mocha/karma spec `✓ name (12ms)`."""
+    Go `--- PASS: name (0.12s)`, mocha/karma spec `✓ name (12ms)`, a `BDD_RESULT` line's `ms`."""
     out = {}
     for sec, case in re.findall(r'^\s*([\d.]+)s (?:setup|call|teardown)\s+(\S+::[^\s\[]+(?:\[[^\n]*?\])?)\s*$', text, re.M):
         out[case] = out.get(case, 0) + float(sec) * 1000
@@ -256,6 +260,13 @@ def case_ms(text):
         out['go::' + case] = float(sec) * 1000
     for case, ms in re.findall(r'^ +[✓✗] (.+?) \((\d+) ?ms\)\s*$', text, re.M):
         out['spec::' + case] = float(ms)
+    for line in re.findall(r'^BDD_RESULT (\{.*\})\s*$', text, re.M):  # the BDD process runner's `ms`, from the scenario's JUnit time
+        try:
+            j = json.loads(line)
+        except ValueError:
+            continue
+        if j.get('id') and isinstance(j.get('ms'), (int, float)) and not isinstance(j['ms'], bool):
+            out['bdd::' + j['id']] = float(j['ms'])
     return {k: int(round(v)) for k, v in out.items()}
 
 
@@ -399,6 +410,151 @@ def report_verdicts(repo, stage, since, snapshot=None):
     return out
 
 
+EXCERPT, OUTPUT = 4000, 8000  # the standard's limits for a case's excerpt and output tail
+
+
+def clip(text, limit, tail=False):
+    text = text.strip('\n')
+    if len(text) <= limit:
+        return text
+    return ('…' + text[-(limit - 1):]) if tail else (text[:limit - 1] + '…')
+
+
+def detail(message='', excerpt='', output='', attempts=0, started_at=''):
+    """A case's optional report fields, the empty ones left out."""
+    d = {}
+    if message.strip():
+        d['message'] = clip(message.strip().split('\n')[0], 500)
+    if excerpt.strip():
+        d['excerpt'] = clip(excerpt, EXCERPT)
+    if output.strip():
+        d['output'] = clip(output, OUTPUT, tail=True)
+    if attempts > 1:
+        d['attempts'] = attempts
+    if started_at:
+        d['started_at'] = started_at
+    return d
+
+
+def case_details(text, verdicts):
+    """{case key of case_verdicts(): detail} from what a log prints about a case beyond its verdict: pytest's failure
+    sections (the `>` and `E` lines, captured output) and short summary reason, pytest-rerunfailures' RERUN lines,
+    behave's failing step and its assertion (printed by behave or logged by `[ BDD ]` hooks), a `BDD_RESULT` line's
+    `message` (else its `reason`) and `excerpt`, and the indented lines under a Go `--- FAIL:`."""
+    out = {}
+
+    def put(key, **kw):
+        d = detail(**kw)
+        if key in verdicts and d:
+            out.setdefault(key, {}).update({k: v for k, v in d.items() if k not in out.get(key, {})})
+
+    for v, case, why in re.findall(r'^(FAILED|ERROR) (\S+::\S+?)(?: - (.+))?$', text, re.M):  # pytest short test summary
+        put(case, message=why or '')
+    reruns = {}
+    for case in re.findall(r'^(\S+::[^\s\[]+(?:\[[^\n]*?\])?) RERUN\b', text, re.M):
+        reruns[case] = reruns.get(case, 0) + 1
+    for case, n in reruns.items():
+        put(case, attempts=n + 1)
+    keys = {}
+    for k in verdicts:  # pytest names a failure section `test_x`, `Class.test_x` or `test_x[param]`
+        parts = k.split('::')[1:]
+        for name in {parts[-1], '.'.join(parts)} if parts else ():
+            keys.setdefault(name, []).append(k)
+    heads = [m for m in re.finditer(r'^_+ (\S.*?) _+$', text, re.M) if m.group(1).strip() in keys]  # a long name gets one `_`
+    ends = sorted([m.start() for m in heads] + [m.start() for m in re.finditer(r'^={3,}', text, re.M)] + [len(text)])
+    failed_at, used = {}, set()
+    for m in heads:
+        hits = keys[m.group(1).strip()]
+        if len(hits) > 1:  # one name in several files: sections print in run order, each after its case's FAILED line
+            for k in hits:
+                if k not in failed_at and str(verdicts[k]).lower().startswith(('fail', 'error')):
+                    line = re.search(rf'^{re.escape(k)}(?: <- \S+)? (?:FAILED|ERROR)\b', text, re.M)
+                    failed_at[k] = line.start() if line else -1
+            hits = sorted((k for k in hits if k not in used and 0 <= failed_at.get(k, -1) < m.start()), key=failed_at.get)[:1]
+        if len(hits) != 1:
+            continue
+        used.add(hits[0])
+        block = text[m.end():next(e for e in ends if e > m.start())]
+        block = re.split(r'^\S+::\S+.* (?:PASSED|FAILED|ERROR|SKIPPED)\b', block, maxsplit=1, flags=re.M)[0]  # instafail: the run goes on
+        lines = block.split('\n')
+        excerpt = '\n'.join(l for l in lines if re.match(r'^(>|E ) ?', l) or re.match(r'^\S+\.py:\d+: ', l))
+        captured = re.findall(r'^-{3,} Captured (?:stdout|stderr|log) call -{3,}\n(.*?)(?=^-{3,} |\Z)', block, re.M | re.S)
+        errs = [l[1:].strip() for l in lines if l.startswith('E ')]
+        put(hits[0], message=errs[0] if errs else '', excerpt=excerpt, output='\n'.join(captured))
+    for m in re.finditer(r'^\s*--- FAIL: (\S+) \([\d.]+s\)\n((?:(?:    |\t).*\n?)*)', text, re.M):
+        name, after = m.group(1), m.group(2)  # go test prints a failing test's log after the line, or with -v before it
+        run = list(re.finditer(rf'^=== (?:RUN|CONT)\s+{re.escape(name)}\n((?:(?!=== |--- ).*\n)*)', text[:m.start()], re.M))
+        body = '\n'.join(x for x in ((run[-1].group(1) if run else ''), after) if x.strip())
+        put('go::' + name, message=body.strip().split('\n')[0].strip() if body.strip() else '', excerpt=body)
+    if re.search(r'\d+ scenarios? passed, \d+ failed', text):
+        for block in re.split(r'^[ \t]*Scenario(?: Outline)?: ', text, flags=re.M)[1:]:
+            name = block.split('\n', 1)[0].strip()
+            step = re.search(r'^([ \t]*(?:Given|When|Then|And|But) .*?\.\.\. (?:failed|error|undefined).*?)$\n?((?:(?![ \t]*(?:Given|When|Then|And|But) )(?!^\S).*\n?){0,40})', block, re.M)
+            if not step:
+                continue
+            body = step.group(2)
+            m = re.search(r'Assertion Failed: (.+)', body) or re.search(r'^\s*(\w+(?:Error|Exception): .+)$', body, re.M)
+            for key in [k for k in verdicts if k == 'behave::' + name or k.endswith('::' + name)]:
+                put(key, message=m.group(1) if m else step.group(1).strip(), excerpt=step.group(1) + '\n' + body)
+    for line in re.findall(r'^BDD_RESULT (\{.*\})\s*$', text, re.M):  # the BDD process runner's reason for a case that did not pass
+        try:
+            j = json.loads(line)
+        except ValueError:
+            continue
+        if j.get('id') and j.get('result') != 'passed' and (j.get('message') or j.get('reason')):
+            put('bdd::' + j['id'], message=str(j.get('message') or j['reason']), excerpt=str(j.get('excerpt') or ''))
+    # a behave run whose hooks log `[ BDD ] func::after_scenario --> === End scenario <name> , Status=Status.failed ===`:
+    # the failing step is the `after_step --> <step> *** FAILED ***` line before it, the traceback the indented lines after
+    for m in re.finditer(r'func::after_scenario --> =+ End scenario (.+?) ?, Status=Status\.(?:failed|error)\w* =+\n((?:[ \t]+\S.*\n)*)', text):
+        name, trace = m.group(1).strip(), m.group(2)
+        steps = re.findall(r'func::after_step --> (.+?) \*\*\* FAILED \*\*\*', text[max(0, m.start() - 4000):m.start()])
+        last = trace.strip().split('\n')[-1].strip() if trace.strip() else ''
+        why = ': '.join(x for x in (steps[-1].strip() if steps else '', last) if x)
+        for key in [k for k in verdicts if k == 'behave::' + name or k.endswith('::' + name)]:
+            put(key, message=why, excerpt='\n'.join(x for x in (steps[-1].strip() if steps else '', trace.rstrip()) if x))
+    return out
+
+
+def report_details(repo, stage, since, snapshot=None):
+    """{case key of report_verdicts(): detail} from the JUnit and robot reports a run wrote: a failure's or error's
+    message and text, the testcase's captured output, a flaky or rerun count, and a timestamp that names its zone."""
+    import xml.etree.ElementTree as ET
+    out = {}
+    for root in (repo / '.nucloud-logs' / stage, repo):
+        if not root.is_dir():
+            continue
+        for path in root.rglob('*.xml'):
+            if any(p in path.parts for p in ('node_modules', '.git', '.venv')) or not fresh(path, since, snapshot):
+                continue
+            try:
+                tree = ET.parse(path)
+            except (ET.ParseError, OSError):
+                continue
+            for tc in tree.iter('testcase'):
+                if not tc.get('name'):
+                    continue
+                key = (tc.get('classname') + '::' if tc.get('classname') else '') + tc.get('name')
+                bad = tc.find('failure') if tc.find('failure') is not None else tc.find('error')
+                skip = tc.find('skipped')
+                why = bad if bad is not None else skip
+                outs = [(e.text or '') for e in tc if e.tag in ('system-out', 'system-err')]
+                reruns = sum(1 for e in tc if e.tag in ('rerunFailure', 'rerunError', 'flakyFailure', 'flakyError'))
+                stamp = tc.get('timestamp') or ''
+                started = stamp.replace('+00:00', 'Z') if re.search(r'(Z|\+00:00)$', stamp) else ''
+                d = detail(message=(why.get('message') or (why.text or '')) if why is not None else '',
+                           excerpt=(bad.text or '') if bad is not None else '', output='\n'.join(outs),
+                           attempts=reruns + 1 if reruns else 0, started_at=re.sub(r'\.\d+Z$', 'Z', started))
+                if d:
+                    out.setdefault(key, d)
+            for suite in tree.iter('suite'):
+                src = os.path.basename(suite.get('source') or '') or suite.get('name') or ''
+                for test in suite.findall('test'):
+                    st = test.find('status')
+                    if st is not None and test.get('name') and (st.text or '').strip():
+                        out.setdefault(src + '::' + test.get('name'), detail(message=st.text))
+    return out
+
+
 def merge_report(rows, reported, inv, reports, base):
     """Log rows plus a JUnit or robot report's cases (keyed classname::name or <file>::<test>). The report wins
     over karma's bare spec::<title> rows, and over a log row of the same test (names compared without case,
@@ -425,8 +581,9 @@ def merge_report(rows, reported, inv, reports, base):
 
 
 def match(logged, inventory):
-    """The inventory id a logged case id names: equal, the same path::name under a different root, or a
-    bare module::name whose module is the inventory file's basename; a [param] suffix is dropped."""
+    """The inventory id a logged case id names: equal, the same path::name under a different root, a JUnit
+    package.Class::method whose class file the inventory names, or a bare module::name whose module is the
+    inventory file's basename; a [param] suffix is dropped."""
     base = re.sub(r'\[.*\]$', '', logged)
     if base in inventory:
         return base
@@ -442,6 +599,12 @@ def match(logged, inventory):
         name = logged[4:].split('/')[0]
         hits = [k for k in inventory if k.endswith('::' + name)]
         return hits[0] if len(hits) == 1 else None
+    if '::' in base and '/' not in base.split('::', 1)[0] and '.' in base.split('::', 1)[0]:
+        cls, name = base.split('::', 1)  # JUnit names the class: com.x.FooTest::bar is <module>/src/test/java/com/x/FooTest.java::bar
+        tail = cls.replace('.', '/') + '.java::' + name
+        hits = [k for k in inventory if k == tail or k.endswith('/' + tail)]
+        if len(hits) == 1:
+            return hits[0]
     if '::' in base and '/' not in base.split('::', 1)[0] and not base.split('::', 1)[0].endswith('.py'):
         module, name = base.split('::', 1)  # `PASS module::test[param]` lines name the module, not its file
         hits = [k for k in inventory if k.split('::', 1)[0].rsplit('/', 1)[-1] == module + '.py'
@@ -469,7 +632,8 @@ def parse_run(text, repo, stage, since, snapshot, inventory, ms, result):
     """One run's cases from what it left: its log (already redacted, ANSI codes removed), the JUnit and robot reports
     it wrote under .nucloud-logs/<stage>/ or the work tree after `since` (not in `snapshot`), and its result
     (pass, fail, timeout, ...). Returns (summary, rows, never_ran): summary is (passed, failed, errors, skipped,
-    label); each row is {case, verdict, ms, kind} with kind `log` or `exit`; never_ran is the reason no case ran, and
+    label); each row is {case, verdict, ms, kind} with kind `log` or `exit`, plus any of message, excerpt, output,
+    attempts and started_at the log or a report shows for that case; never_ran is the reason no case ran, and
     then summary and rows are None and []. `inventory` is {case id: case id} of the repo's cases."""
     exit_ok = result == 'pass'
     s = summary(text)
@@ -478,11 +642,20 @@ def parse_run(text, repo, stage, since, snapshot, inventory, ms, result):
         return None, [], why
     rows, inv = [], inventory
     times, reports = case_ms(text), report_ms(repo, stage, since, snapshot)
-    for case, v in case_verdicts(text).items():
+    verdicts = case_verdicts(text)
+    details = case_details(text, verdicts)
+    for case, v in verdicts.items():
         name = re.sub(r'^\w+::', '', case) if case.startswith(('behave::', 'bdd::', 'spec::', 'case::')) else case.split('::')[-1]
         rows.append({'case': match(case, inv) or resolve_path(repo, case), 'verdict': v,
-                     'ms': times.get(case, reports.get(case, reports.get(name, ''))), 'kind': 'log'})
-    rows = merge_report(rows, report_verdicts(repo, stage, since, snapshot), inv, reports, {'kind': 'log'})
+                     'ms': times.get(case, reports.get(case, reports.get(name, ''))), 'kind': 'log', **details.get(case, {})})
+    reported = report_verdicts(repo, stage, since, snapshot)
+    rows = merge_report(rows, reported, inv, reports, {'kind': 'log'})
+    if reported:
+        rdetails = report_details(repo, stage, since, snapshot)
+        byname = {match(k, inv) or k: d for k, d in rdetails.items()}
+        for r in rows:
+            for k, val in byname.get(r['case'], {}).items():
+                r.setdefault(k, val)
     if s is None and rows:  # no framework total, but the log names each case's verdict (pytest -v, Gradle)
         vs = [r['verdict'] for r in rows]
         s = (vs.count('pass'), vs.count('fail'), vs.count('blocked'), vs.count('not_run'), 'cases')

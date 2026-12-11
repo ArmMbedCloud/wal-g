@@ -19,9 +19,9 @@ MACHINE          ?= $(ENV)
 override ENV     := $(MACHINE)
 ONLY             ?=
 
-# REPORT unset: [nucloud] report in the untracked .izlocal names this system's trackHammer; REPORT= turns it off.
+# REPORT unset: [nucloud] report in the untracked .izlocal, else the central trackHammer https://trackhammer.cortex.izuma.io; REPORT= turns it off.
 ifeq ($(origin REPORT),undefined)
-REPORT := $(shell python3 -c 'import pathlib,sys; toml=__import__("tomllib" if sys.version_info >= (3,11) else "tomli"); p=pathlib.Path(".izlocal"); print(toml.loads(p.read_text()).get("nucloud",{}).get("report","") if p.is_file() else "")' 2>/dev/null)
+REPORT := $(shell python3 -c 'import pathlib,sys; toml=__import__("tomllib" if sys.version_info >= (3,11) else "tomli"); p=pathlib.Path(".izlocal"); print(toml.loads(p.read_text()).get("nucloud",{}).get("report","https://trackhammer.cortex.izuma.io") if p.is_file() else "https://trackhammer.cortex.izuma.io")' 2>/dev/null)
 endif
 
 export BUILD_NUMBER IMAGE_SUFFIX ENV ONLY COLOR TAGS EXCLUDE_TAGS UPDATE REPORT REPORT_TOKEN FILE
@@ -70,6 +70,10 @@ test:  ## Run the repo's unit tests inside the Dockerfile's test target, if it h
 .PHONY: report-send
 report-send:  ## Send a kept report to trackHammer: FILE=<report.json>, or every pending one; REPORT=<url>
 	@./makehelp-nucloud.sh report-send
+
+.PHONY: report-status
+report-status:  ## List reports not yet in trackHammer (pending, refused), the latest receipts and the server's health
+	@./makehelp-nucloud.sh report-status
 
 .PHONY: inventory-send
 inventory-send:  ## Send this repo's cases, tags and about text to trackHammer: REPORT=<url or path>
